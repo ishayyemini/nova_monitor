@@ -118,13 +118,13 @@ function LabeledInput({ label, value, onChange, placeholder }: { label: string; 
 
 function StreamPanel({ title, snapshot }: { title: string; snapshot?: StreamSnapshot | null }) {
   return (
-    <div style={{ border: '1px solid #ddd', borderRadius: 6, padding: '0.5rem 0.75rem', display: 'flex', flexDirection: 'column', minHeight: 260 }}>
+    <div style={{ border: '1px solid #ddd', borderRadius: 6, padding: '0.5rem 0.75rem', display: 'flex', flexDirection: 'column-reverse', minHeight: 100, maxHeight: 500 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
         <div style={{ fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: 0.5, fontWeight: 600, color: '#555' }}>{title}</div>
         {snapshot && <Badge color={snapshot.error ? '#d9534f' : snapshot.ended ? '#999' : '#28a745'}>{snapshot.error ? 'Error' : snapshot.ended ? 'Ended' : 'Live'}</Badge>}
       </div>
       <div style={{ fontSize: '0.6rem', color: '#777', marginBottom: 4 }}>{snapshot?.command || '—'}</div>
-      <pre style={{ margin: 0, fontSize: '0.7rem', lineHeight: 1.28, whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: '#111', color: '#eee', padding: '0.5rem', borderRadius: 4, flex: 1, overflow: 'auto', textAlign: 'start' }}>
+      <pre style={{ display: 'flex', margin: 0, fontSize: '0.7rem', lineHeight: 1.28, whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: '#111', color: '#eee', padding: '0.5rem', borderRadius: 4, flex: 1, overflow: 'auto', textAlign: 'start', flexDirection: 'column-reverse' }}>
         {snapshot?.text?.trim() ? snapshot.text : <span style={{ opacity: 0.4 }}>(no data)</span>}
       </pre>
       {snapshot?.error && <div style={{ color: '#d9534f', fontSize: '0.7rem', marginTop: 4 }}>Err: {snapshot.error}</div>}
