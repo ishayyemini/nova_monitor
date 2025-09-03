@@ -7,7 +7,7 @@ import path from 'path';
 dotenv.config();
 
 const PORT = process.env.SERVER_PORT ? Number(process.env.SERVER_PORT) : 3001;
-const MONITOR_COMMAND = process.env.MONITOR_COMMAND || 'sh ./monitor.sh';
+const DEFAULT_MONITOR_CMD = process.env.MONITOR_COMMAND || 'sh ./monitor.sh';
 
 // SSH configuration from environment
 function buildSshConfig() {
@@ -39,8 +39,93 @@ let conn = null; // current SSH connection
 let connecting = false;
 let lastConnectAttempt = 0;
 let reconnectTimer = null;
-let lastMonitorResult = null; // cache last successful result
-let execInProgress = false;
+
+// Streaming state
+let currentParams = null; // { dir, outfile, errfile }
+const streamStates = {
+  monitor: null,
+  out: null,
+  err: null,
+};
+
+const MAX_BUFFER_CHARS = 200_000; // per stream cap
+
+function makeEmptyStreamState(name, command) {
+  return {
+    name,
+    command,
+    startedAt: new Date().toISOString(),
+    buffer: '',
+    ended: false,
+    error: null,
+  };
+}
+
+function trimBuffer(str) {
+  if (str.length <= MAX_BUFFER_CHARS) return str;
+  return str.slice(str.length - MAX_BUFFER_CHARS);
+}
+
+function destroyStream(key) {
+  const s = streamStates[key];
+  if (s && s._stream) {
+    try { s._stream.close(); } catch {}
+    try { s._stream.end(); } catch {}
+  }
+  streamStates[key] = null;
+}
+
+function destroyAllStreams() {
+  ['monitor','out','err'].forEach(destroyStream);
+}
+
+function startStream(key, execCommand) {
+  if (!conn) return;
+  destroyStream(key);
+  const state = makeEmptyStreamState(key, execCommand);
+  streamStates[key] = state;
+  try {
+    conn.exec(execCommand, (err, stream) => {
+      if (err) {
+        state.error = err.message;
+        state.ended = true;
+        return;
+      }
+      state._stream = stream;
+      stream.on('data', (d) => {
+        state.buffer = trimBuffer(state.buffer + d.toString('utf8'));
+      });
+      stream.stderr.on('data', (d) => {
+        // ignoring stderr per requirements
+      });
+      stream.on('close', () => {
+        state.ended = true;
+      });
+      stream.on('error', (e) => {
+        state.error = e.message;
+        state.ended = true;
+      });
+    });
+  } catch (e) {
+    state.error = e.message;
+    state.ended = true;
+  }
+}
+
+function startAllStreams() {
+  if (!conn) return;
+  if (!currentParams) return;
+  const { dir, outfile, errfile } = currentParams;
+  const safeDir = dir.replace(/"/g,''); // naive quote strip
+  const baseCd = `cd "${safeDir}" || cd ${safeDir}`; // attempt quoted then unquoted
+  // Commands (monitor executed once; if script itself terminates we mark ended)
+  const monitorCmd = `${baseCd} && ${DEFAULT_MONITOR_CMD}`;
+  const outTailCmd = `${baseCd} && tail -f ${outfile}`;
+  const errTailCmd = `${baseCd} && tail -f ${errfile}`;
+  startStream('monitor', monitorCmd);
+  startStream('out', outTailCmd);
+  startStream('err', errTailCmd);
+}
 
 const RECONNECT_BASE_DELAY = 3000;
 const RECONNECT_MAX_DELAY = 30000;
@@ -63,8 +148,7 @@ function connect() {
     console.warn('[SSH] Missing SSH env vars (SSH_HOST, SSH_USER). Server will operate in degraded mode.');
     return;
   }
-  if (conn) return; // already connected
-  if (connecting) return;
+  if (conn || connecting) return;
   connecting = true;
   lastConnectAttempt = Date.now();
   const c = new SSHClient();
@@ -74,6 +158,8 @@ function connect() {
     connecting = false;
     reconnectAttempts = 0;
     console.log('[SSH] Connected');
+    // Restart streams on reconnect
+    startAllStreams();
   });
   c.on('error', (err) => {
     console.error('[SSH] Error:', err.message);
@@ -82,12 +168,14 @@ function connect() {
     console.warn('[SSH] Connection closed', hadError ? '(with error)' : '');
     conn = null;
     connecting = false;
+    destroyAllStreams();
     scheduleReconnect('close');
   });
   c.on('end', () => {
     console.warn('[SSH] Connection ended');
     conn = null;
     connecting = false;
+    destroyAllStreams();
     scheduleReconnect('end');
   });
   try {
@@ -103,7 +191,6 @@ async function ensureConnection() {
   if (conn) return true;
   if (!sshConfig) return false;
   if (!connecting) connect();
-  // wait briefly for connection
   const start = Date.now();
   while (Date.now() - start < 3000) {
     if (conn) return true;
@@ -112,36 +199,56 @@ async function ensureConnection() {
   return !!conn;
 }
 
-function execMonitorCommand(command = MONITOR_COMMAND) {
-  return new Promise((resolve, reject) => {
-    if (!conn) return reject(new Error('Not connected'));
-    const started = Date.now();
-    conn.exec(command, (err, stream) => {
-      if (err) return reject(err);
-      let stdout = '';
-      let stderr = '';
-      stream.on('close', (code, signal) => {
-        const result = {
-          success: code === 0,
-          code,
-            signal,
-          stdout,
-          stderr,
-          durationMs: Date.now() - started,
-          timestamp: new Date().toISOString(),
-          command,
-        };
-        lastMonitorResult = result;
-        resolve(result);
-      });
-      stream.on('data', (data) => { stdout += data.toString(); });
-      stream.stderr.on('data', (data) => { stderr += data.toString(); });
-    });
-  });
-}
-
 const app = express();
 app.use(express.json());
+
+app.post('/api/config', async (req, res) => {
+  const { dir, outfile, errfile } = req.body || {};
+  if (!dir || !outfile || !errfile) {
+    return res.status(400).json({ ok: false, error: 'dir, outfile, errfile are required' });
+  }
+  currentParams = { dir, outfile, errfile };
+  if (!(await ensureConnection())) {
+    return res.status(202).json({ ok: true, warning: 'SSH not connected yet; streams will start once connected', params: currentParams });
+  }
+  startAllStreams();
+  res.json({ ok: true, params: currentParams });
+});
+
+app.get('/api/streams', (_req, res) => {
+  if (!currentParams) {
+    return res.status(404).json({ ok: false, error: 'No configuration set yet (POST /api/config)' });
+  }
+  res.json({
+    ok: true,
+    ssh: !!conn,
+    connecting,
+    params: currentParams,
+    streams: {
+      monitor: streamStates.monitor && {
+        command: streamStates.monitor.command,
+        startedAt: streamStates.monitor.startedAt,
+        ended: streamStates.monitor.ended,
+        error: streamStates.monitor.error,
+        text: streamStates.monitor.buffer,
+      },
+      out: streamStates.out && {
+        command: streamStates.out.command,
+        startedAt: streamStates.out.startedAt,
+        ended: streamStates.out.ended,
+        error: streamStates.out.error,
+        text: streamStates.out.buffer,
+      },
+      err: streamStates.err && {
+        command: streamStates.err.command,
+        startedAt: streamStates.err.startedAt,
+        ended: streamStates.err.ended,
+        error: streamStates.err.error,
+        text: streamStates.err.buffer,
+      },
+    }
+  });
+});
 
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -150,47 +257,31 @@ app.get('/api/health', (_req, res) => {
     connecting,
     configured: !!sshConfig,
     lastConnectAttempt,
-    lastMonitorResult,
+    activeParams: currentParams,
+    activeStreams: Object.fromEntries(Object.entries(streamStates).map(([k,v]) => [k, !!(v && !v.ended)])),
   });
 });
 
-app.get('/api/monitor', async (req, res) => {
-  const cmd = (req.query.cmd && typeof req.query.cmd === 'string') ? req.query.cmd : MONITOR_COMMAND;
-  if (!sshConfig) {
-    return res.status(503).json({ success: false, error: 'SSH not configured (set SSH_HOST, SSH_USER, auth).' });
+// Legacy endpoint kept for backward compatibility (returns monitor stream snapshot if present)
+app.get('/api/monitor', (req, res) => {
+  if (streamStates.monitor) {
+    return res.json({ success: true, stdout: streamStates.monitor.buffer, command: streamStates.monitor.command });
   }
-  const connected = await ensureConnection();
-  if (!connected) {
-    return res.status(503).json({ success: false, error: 'SSH not connected yet.' });
-  }
-  if (execInProgress) {
-    return res.status(429).json({ success: false, error: 'Previous command still running', lastMonitorResult });
-  }
-  execInProgress = true;
-  try {
-    const result = await execMonitorCommand(cmd);
-    res.json(result);
-  } catch (e) {
-    res.status(500).json({ success: false, error: e.message });
-  } finally {
-    execInProgress = false;
-  }
+  res.status(404).json({ success: false, error: 'Monitor stream not started. POST /api/config first.' });
 });
 
-// Fallback root message
 app.get('/', (_req, res) => {
-  res.json({ service: 'nova_monitor backend', endpoints: ['/api/health', '/api/monitor'] });
+  res.json({ service: 'nova_monitor backend', endpoints: ['/api/config (POST)', '/api/streams', '/api/health'] });
 });
 
 app.listen(PORT, () => {
   console.log(`Backend server listening on :${PORT}`);
-  // Attempt initial connection
   connect();
 });
 
 process.on('SIGINT', () => {
   console.log('Shutting down...');
+  destroyAllStreams();
   if (conn) conn.end();
   process.exit(0);
 });
-
