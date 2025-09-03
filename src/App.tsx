@@ -20,10 +20,36 @@ interface StreamsResponse {
   };
 }
 
+// Helper to safely pull an error message from unknown JSON
+function extractErrorMessage(v: unknown): string | null {
+  if (v && typeof v === 'object' && 'error' in v) {
+    const maybe = (v as { error?: unknown }).error;
+    if (typeof maybe === 'string') return maybe;
+  }
+  return null;
+}
+
+function getQueryParam(name: string): string | null {
+  if (typeof window === 'undefined') return null;
+  const url = new URL(window.location.href);
+  const v = url.searchParams.get(name);
+  return v === null ? null : v;
+}
+
+function setQueryParams(params: Record<string,string>) {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  Object.entries(params).forEach(([k,v]) => {
+    if (v) url.searchParams.set(k, v); else url.searchParams.delete(k);
+  });
+  // Avoid adding history entries repeatedly
+  window.history.replaceState({}, '', url.toString());
+}
+
 function App() {
-  const [dir, setDir] = useState('~');
-  const [outfile, setOutfile] = useState('out.log');
-  const [errfile, setErrfile] = useState('err.log');
+  const [dir, setDir] = useState(() => getQueryParam('dir') || '~');
+  const [outfile, setOutfile] = useState(() => getQueryParam('outfile') || 'out.log');
+  const [errfile, setErrfile] = useState(() => getQueryParam('errfile') || 'err.log');
   const [submitting, setSubmitting] = useState(false);
   const [configApplied, setConfigApplied] = useState(false);
   const [streams, setStreams] = useState<StreamsResponse | null>(null);
@@ -46,6 +72,8 @@ function App() {
           throw new Error(j.error || 'Failed to set config');
         }
         setConfigApplied(true);
+        // Persist parameters to query string
+        setQueryParams({ dir, outfile, errfile });
       })
       .catch(err => setError(err.message))
       .finally(() => setSubmitting(false));
@@ -56,8 +84,12 @@ function App() {
     function poll() {
       fetch('/api/streams')
         .then(async r => {
-          const j: StreamsResponse = await r.json();
-          if (!r.ok) throw new Error((j as any).error || 'Fetch failed');
+          const raw = await r.json();
+          if (!r.ok) {
+            const msg = extractErrorMessage(raw) || 'Fetch failed';
+            throw new Error(msg);
+          }
+          const j = raw as StreamsResponse; // trust backend on success
           setStreams(j);
           setError(null);
           setLastUpdated(Date.now());
@@ -74,7 +106,7 @@ function App() {
       <h1>Remote Streams</h1>
       <p style={{ marginTop: '-0.35rem', color: '#666' }}>Configure directory & log files, then view 3 live outputs (monitor.sh, tail -f outfile, tail -f errfile).</p>
 
-      <form onSubmit={submitConfig} style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem', alignItems: 'flex-end', marginBottom: '1rem' }}>
+      <form onSubmit={submitConfig} style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem', alignItems: 'flex-end', justifyContent: 'center', marginBottom: '1rem' }}>
         <LabeledInput label="Directory" value={dir} onChange={setDir} placeholder="~/app" />
         <LabeledInput label="Out file" value={outfile} onChange={setOutfile} placeholder="out.log" />
         <LabeledInput label="Err file" value={errfile} onChange={setErrfile} placeholder="err.log" />
@@ -134,7 +166,7 @@ function StreamPanel({ title, snapshot }: { title: string; snapshot?: StreamSnap
 
 function StatusBar({ loading, error, lastUpdated, connected }: { loading: boolean; error: string | null; lastUpdated: number | null; connected: boolean; }) {
   return (
-    <div style={{ display: 'flex', gap: '1rem', alignItems: 'center', fontSize: '0.8rem', marginTop: '0.25rem' }}>
+    <div style={{ display: 'flex', gap: '1rem', alignItems: 'center', fontSize: '0.8rem', marginTop: '0.25rem', justifySelf: 'center' }}>
       <Badge color={loading ? '#f0ad4e' : error ? '#d9534f' : connected ? '#28a745' : '#999'}>
         {loading ? 'Loading' : error ? 'Error' : connected ? 'Connected' : 'Idle'}
       </Badge>
