@@ -86,7 +86,7 @@ function App() {
       <StatusBar loading={submitting || (configApplied && !streams)} error={error} lastUpdated={lastUpdated} connected={!!streams?.ssh} />
 
       {streams && (
-        <div style={{ display: 'grid', gap: '1rem', gridTemplateColumns: 'repeat(auto-fit,minmax(300px,1fr))', marginTop: '1rem' }}>
+        <div style={{ display: 'grid', gap: '1rem', gridTemplateColumns: 'repeat(auto-fit,minmax(600px,1fr))', marginTop: '1rem' }}>
           <StreamPanel title="monitor.sh" snapshot={streams.streams.monitor} />
           <StreamPanel title="tail -f {outfile}" snapshot={streams.streams.out} />
           <StreamPanel title="tail -f {errfile}" snapshot={streams.streams.err} />
@@ -124,7 +124,7 @@ function StreamPanel({ title, snapshot }: { title: string; snapshot?: StreamSnap
         {snapshot && <Badge color={snapshot.error ? '#d9534f' : snapshot.ended ? '#999' : '#28a745'}>{snapshot.error ? 'Error' : snapshot.ended ? 'Ended' : 'Live'}</Badge>}
       </div>
       <div style={{ fontSize: '0.6rem', color: '#777', marginBottom: 4 }}>{snapshot?.command || '—'}</div>
-      <pre style={{ margin: 0, fontSize: '0.7rem', lineHeight: 1.28, whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: '#111', color: '#eee', padding: '0.5rem', borderRadius: 4, flex: 1, overflow: 'auto' }}>
+      <pre style={{ margin: 0, fontSize: '0.7rem', lineHeight: 1.28, whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: '#111', color: '#eee', padding: '0.5rem', borderRadius: 4, flex: 1, overflow: 'auto', textAlign: 'start' }}>
         {snapshot?.text?.trim() ? snapshot.text : <span style={{ opacity: 0.4 }}>(no data)</span>}
       </pre>
       {snapshot?.error && <div style={{ color: '#d9534f', fontSize: '0.7rem', marginTop: 4 }}>Err: {snapshot.error}</div>}

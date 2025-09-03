@@ -56,9 +56,16 @@ function makeEmptyStreamState(name, command) {
     command,
     startedAt: new Date().toISOString(),
     buffer: '',
+    currentLine: '', // line currently being built (not yet finalized w/ newline)
+    carry: '',       // possible partial ANSI escape sequence at chunk end
     ended: false,
     error: null,
   };
+}
+
+function combinedText(state){
+  if (!state) return '';
+  return trimBuffer(state.buffer) + state.currentLine; // currentLine intentionally not trimmed separately
 }
 
 function trimBuffer(str) {
@@ -79,13 +86,95 @@ function destroyAllStreams() {
   ['monitor','out','err'].forEach(destroyStream);
 }
 
+// Detect if a substring at end is an incomplete ANSI escape (to carry over)
+function extractCarry(data){
+  const escIndex = data.lastIndexOf('\x1b');
+  if (escIndex === -1) return { data, carry: '' };
+  const tail = data.slice(escIndex);
+  // Complete patterns we consider (CSI with final byte A-Za-z, ESCc, single ESC )
+  if (/^\x1bc$/.test(tail)) return { data, carry: '' }; // reset complete
+  if (/^\x1b$/.test(tail)) return { data: data.slice(0, escIndex), carry: tail }; // single ESC incomplete
+  if (/^\x1b\[[0-9;]*[A-Za-z]$/.test(tail)) return { data, carry: '' }; // full CSI
+  if (/^\x1b\[[0-9;]*$/.test(tail)) return { data: data.slice(0, escIndex), carry: tail }; // partial CSI
+  // Otherwise treat as complete
+  return { data, carry: '' };
+}
+
+function detectLastClearIndex(text){
+  let last = -1;
+  // Direct full clears / resets
+  const patterns = [/\x1bc/g, /\x1b\[2J/g, /\x1b\[3J/g];
+  patterns.forEach(r => { let m; while((m = r.exec(text))) last = Math.max(last, r.lastIndex); });
+  // Sequence ESC[H followed by ESC[J (common clear variant)
+  // We'll look for the last ESC[J and see if there's an ESC[H before it (after previous clear)
+  const jRegex = /\x1b\[J/g; let m;
+  while((m = jRegex.exec(text))){
+    const upto = m.index;
+    const hPos = text.lastIndexOf('\x1b[H', upto);
+    if (hPos !== -1) last = Math.max(last, jRegex.lastIndex); // treat as clear through J
+  }
+  return last; // position AFTER the clear sequence
+}
+
+function applySegment(state, seg){
+  if (!seg) return;
+  const lines = seg.split('\n');
+  state.currentLine += lines[0];
+  if (lines.length > 1){
+    // finalize first current line
+    state.buffer += state.currentLine + '\n';
+    state.currentLine = '';
+    for (let i=1;i<lines.length-1;i++){
+      state.buffer += lines[i] + '\n';
+    }
+    state.currentLine = lines[lines.length-1];
+  }
+  if (state.buffer.length > MAX_BUFFER_CHARS){
+    state.buffer = trimBuffer(state.buffer);
+  }
+}
+
+function processChunk(state, chunk){
+  let incoming = chunk.toString('utf8');
+  // Prepend carry from previous chunk (partial escape seq)
+  if (state.carry){
+    incoming = state.carry + incoming;
+    state.carry = '';
+  }
+  // Extract new carry if incomplete escape at tail
+  const { data, carry } = extractCarry(incoming);
+  state.carry = carry;
+  let text = data;
+
+  // Locate last clear sequence; if found, drop everything before it and reset buffers
+  const clearPos = detectLastClearIndex(text);
+  if (clearPos !== -1){
+    // slice remaining after clear sequence
+    text = text.slice(clearPos);
+    state.buffer = '';
+    state.currentLine = '';
+  }
+
+  // Normalize CRLF first
+  text = text.replace(/\r\n/g, '\n');
+  // Split on carriage returns (progress-style updates)
+  const parts = text.split('\r');
+  // First part extends current line
+  applySegment(state, parts[0]);
+  for (let i=1;i<parts.length;i++){
+    // Carriage return returns to line start; we overwrite current line
+    state.currentLine = '';
+    applySegment(state, parts[i]);
+  }
+}
+
 function startStream(key, execCommand) {
   if (!conn) return;
   destroyStream(key);
   const state = makeEmptyStreamState(key, execCommand);
   streamStates[key] = state;
   try {
-    conn.exec(execCommand, (err, stream) => {
+    conn.exec(execCommand, { pty: { term: 'xterm-256color', cols: 110, rows: 48 } }, (err, stream) => {
       if (err) {
         state.error = err.message;
         state.ended = true;
@@ -93,10 +182,10 @@ function startStream(key, execCommand) {
       }
       state._stream = stream;
       stream.on('data', (d) => {
-        state.buffer = trimBuffer(state.buffer + d.toString('utf8'));
+        processChunk(state, d);
       });
-      stream.stderr.on('data', (d) => {
-        // ignoring stderr per requirements
+      stream.stderr.on('data', (_d) => {
+        // intentionally ignored
       });
       stream.on('close', () => {
         state.ended = true;
@@ -117,8 +206,7 @@ function startAllStreams() {
   if (!currentParams) return;
   const { dir, outfile, errfile } = currentParams;
   const safeDir = dir.replace(/"/g,''); // naive quote strip
-  const baseCd = `cd "${safeDir}" || cd ${safeDir}`; // attempt quoted then unquoted
-  // Commands (monitor executed once; if script itself terminates we mark ended)
+  const baseCd = `cd ${safeDir}`;
   const monitorCmd = `${baseCd} && ${DEFAULT_MONITOR_CMD}`;
   const outTailCmd = `${baseCd} && tail -f ${outfile}`;
   const errTailCmd = `${baseCd} && tail -f ${errfile}`;
@@ -230,21 +318,21 @@ app.get('/api/streams', (_req, res) => {
         startedAt: streamStates.monitor.startedAt,
         ended: streamStates.monitor.ended,
         error: streamStates.monitor.error,
-        text: streamStates.monitor.buffer,
+        text: combinedText(streamStates.monitor),
       },
       out: streamStates.out && {
         command: streamStates.out.command,
         startedAt: streamStates.out.startedAt,
         ended: streamStates.out.ended,
         error: streamStates.out.error,
-        text: streamStates.out.buffer,
+        text: combinedText(streamStates.out),
       },
       err: streamStates.err && {
         command: streamStates.err.command,
         startedAt: streamStates.err.startedAt,
         ended: streamStates.err.ended,
         error: streamStates.err.error,
-        text: streamStates.err.buffer,
+        text: combinedText(streamStates.err),
       },
     }
   });
@@ -260,14 +348,6 @@ app.get('/api/health', (_req, res) => {
     activeParams: currentParams,
     activeStreams: Object.fromEntries(Object.entries(streamStates).map(([k,v]) => [k, !!(v && !v.ended)])),
   });
-});
-
-// Legacy endpoint kept for backward compatibility (returns monitor stream snapshot if present)
-app.get('/api/monitor', (req, res) => {
-  if (streamStates.monitor) {
-    return res.json({ success: true, stdout: streamStates.monitor.buffer, command: streamStates.monitor.command });
-  }
-  res.status(404).json({ success: false, error: 'Monitor stream not started. POST /api/config first.' });
 });
 
 app.get('/', (_req, res) => {
